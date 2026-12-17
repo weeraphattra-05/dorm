@@ -1,0 +1,33 @@
+@import "tailwindcss";
+
+body { @apply bg-slate-50 text-slate-900 antialiased; font-family: system-ui, "Noto Sans Thai", sans-serif; }
+.btn { @apply inline-flex items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-indigo-700 disabled:opacity-50; }
+.btn-outline { @apply inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-50; }
+.input { @apply h-10 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-200; }
+.card { @apply rounded-2xl border border-slate-200 bg-white; }
+
+/* เพิ่มส่วนนี้ต่อท้ายสำหรับสั่งพิมพ์ / บันทึก PDF */
+@media print {
+  body * {
+    visibility: hidden;
+  }
+  #printable-bill,
+  #printable-bill * {
+    visibility: visible;
+  }
+  #printable-bill {
+    position: fixed;
+    left: 0;
+    top: 0;
+    width: 100%;
+    padding: 20px;
+    background: white;
+    color: black;
+    box-shadow: none !important;
+    border: none !important;
+  }
+  @page {
+    size: A4;
+    margin: 10mm;
+  }
+}
