@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
-  CalendarDays,
   Camera,
   CheckCircle2,
   Copy,
   FileText,
+  Lock,
   Plus,
   Printer,
   Trash2,
@@ -60,67 +60,63 @@ interface ExtraItem {
 
 const fmtDMY = (iso: string | null | undefined) => {
   if (!iso) return "ว/ด/ป";
+  if (/^\d{4}-\d{2}$/.test(iso)) {
+    const [y, m] = iso.split("-");
+    return `${m}/${y}`;
+  }
   const [y, m, d] = iso.split("-");
   if (!y || !m || !d) return iso;
   return `${d}/${m}/${y}`;
 };
 
-const toIsoDate = (val: string) => {
-  if (/^\d{4}-\d{2}-\d{2}$/.test(val)) return val;
-  if (/^\d{4}-\d{2}$/.test(val)) return `${val}-01`;
-  return todayStr();
-};
-
 export default function Billing() {
   const { dorm } = useDorm();
   const [rooms, setRooms] = useState<RoomOpt[]>([]);
-  const [, setResidents] = useState<ResidentOpt[]>([]);
+  const [residents, setResidents] = useState<ResidentOpt[]>([]);
   const [bills, setBills] = useState<BillRow[]>([]);
   const [selectedMonth, setSelectedMonth] = useState(todayStr().slice(0, 7));
   const [typeFilter, setTypeFilter] = useState<"all" | "daily" | "monthly">("all");
   const [saving, setSaving] = useState(false);
   const [readingMeter, setReadingMeter] = useState<"elec" | "water" | null>(null);
 
-  const periodDateRef = useRef<HTMLInputElement>(null);
   const elecImgRef = useRef<HTMLInputElement>(null);
   const waterImgRef = useRef<HTMLInputElement>(null);
 
-  // โหมดเอกสารในตัวอย่างบิล (ใบแจ้งค่าเช่า vs ใบเสร็จรับเงิน)
   const [docMode, setDocMode] = useState<"invoice" | "receipt">("invoice");
-  // บิลที่เลือกพิมพ์ย้อนหลังจากตารางด้านล่าง
   const [historyPrintBill, setHistoryPrintBill] = useState<BillRow | null>(null);
+  // สถานะว่าบิลปัจจุบันถูกบันทึกลง DB แล้วหรือยัง (ข้อ 8.5)
+  const [isCurrentSaved, setIsCurrentSaved] = useState(false);
 
-  // ฟอร์มออกบิล & จดมิเตอร์
+  // ฟอร์มออกบิล
   const [roomId, setRoomId] = useState("");
   const [billingType, setBillingType] = useState<"monthly" | "daily">("monthly");
-  const [period, setPeriod] = useState(todayStr());
+  const [periodMonth, setPeriodMonth] = useState(todayStr().slice(0, 7)); // สำหรับรายเดือน
+  const [periodDate, setPeriodDate] = useState(todayStr()); // สำหรับรายวัน
   const [dueDate, setDueDate] = useState("");
   const [residentName, setResidentName] = useState("");
   const [roomCharge, setRoomCharge] = useState("0");
 
-  // รายวัน: กรอกราคาค่าน้ำ-ค่าไฟได้โดยตรง
+  // รายวัน
   const [dailyElecPrice, setDailyElecPrice] = useState("0");
   const [dailyWaterPrice, setDailyWaterPrice] = useState("0");
 
-  // รายเดือน: ค่าไฟ (รองรับทั้งตามมิเตอร์และเหมาจ่าย)
+  // รายเดือน: ค่าไฟ
   const [elecMode, setElecMode] = useState<"meter" | "flat">("meter");
   const [elecPrev, setElecPrev] = useState("0");
   const [elecCurr, setElecCurr] = useState("0");
   const [elecRate, setElecRate] = useState("8");
   const [elecFlatFee, setElecFlatFee] = useState("0");
 
-  // รายเดือน: ค่าน้ำ (รองรับทั้งตามมิเตอร์และเหมาจ่าย)
+  // รายเดือน: ค่าน้ำ
   const [waterMode, setWaterMode] = useState<"meter" | "flat">("meter");
   const [waterPrev, setWaterPrev] = useState("0");
   const [waterCurr, setWaterCurr] = useState("0");
   const [waterRate, setWaterRate] = useState("18");
   const [waterFlatFee, setWaterFlatFee] = useState("100");
 
-  // ค่าใช้จ่ายอื่นๆ
   const [extraItems, setExtraItems] = useState<ExtraItem[]>([]);
   const [note, setNote] = useState("");
 
-  // ช่องทางชำระเงิน (จำไว้ใน localStorage ของเครื่องให้อัตโนมัติ)
   const [bankInfo, setBankInfo] = useState(() => {
     return localStorage.getItem("dorm_bank_info") || "";
   });
@@ -153,17 +149,9 @@ export default function Billing() {
     const sortedRooms = ((r.data as RoomOpt[]) ?? []).sort((a, b) => {
       const [frontA = "", backA = ""] = a.room_no.split("/");
       const [frontB = "", backB = ""] = b.room_no.split("/");
-
-      const backCompare = backA.localeCompare(backB, undefined, {
-        numeric: true,
-        sensitivity: "base",
-      });
+      const backCompare = backA.localeCompare(backB, undefined, { numeric: true, sensitivity: "base" });
       if (backCompare !== 0) return backCompare;
-
-      return frontA.localeCompare(frontB, undefined, {
-        numeric: true,
-        sensitivity: "base",
-      });
+      return frontA.localeCompare(frontB, undefined, { numeric: true, sensitivity: "base" });
     });
 
     setRooms(sortedRooms);
@@ -175,14 +163,19 @@ export default function Billing() {
     loadData();
   }, [loadData]);
 
-  // เลือกห้องแล้วดึงข้อมูลอัตโนมัติ (ไม่กรอกชื่อผู้เช่าอัตโนมัติ)
+  // เมื่อมีการแก้ไขฟอร์ม ให้เปลี่ยนสถานะเป็น "ยังไม่บันทึก"
+  const markDirty = () => {
+    if (historyPrintBill) setHistoryPrintBill(null);
+    if (isCurrentSaved) setIsCurrentSaved(false);
+  };
+
   const onSelectRoom = (id: string) => {
     setHistoryPrintBill(null);
+    setIsCurrentSaved(false);
     setRoomId(id);
     const rm = rooms.find((x) => x.id === id);
     if (!rm) return;
     setBillingType(rm.rental_type);
-    setPeriod(todayStr());
     setRoomCharge(String(rm.monthly_rent || 0));
 
     const lastBill = bills.find((x) => x.room_id === id || x.room_no === rm.room_no);
@@ -199,7 +192,7 @@ export default function Billing() {
     }
   };
 
-  // ส่งรูปมิเตอร์ให้ AI อ่านตัวเลข
+  // ส่งรูปมิเตอร์ให้ AI อ่าน
   const handleReadMeterImage = async (file: File | null, target: "elec" | "water") => {
     if (!file) return;
     setReadingMeter(target);
@@ -221,45 +214,52 @@ export default function Billing() {
 
       const rawVal = String(data?.reading ?? data?.value ?? "").replace(/[^\d.]/g, "");
       if (error || !rawVal) {
-        toast.error("อ่านเลขมิเตอร์จากรูปไม่สำเร็จ กรุณาลองรูปที่ชัดขึ้นหรือกรอกเอง");
+        toast.error(
+          "อ่านเลขมิเตอร์จากรูปไม่สำเร็จ (ตรวจสอบรูปหรือการตั้งค่า GEMINI_API_KEY ใน Supabase Edge Function)"
+        );
         return;
       }
 
+      markDirty();
       if (target === "elec") setElecCurr(rawVal);
       else setWaterCurr(rawVal);
 
       toast.success(`อ่านเลข${target === "elec" ? "มิเตอร์ไฟ" : "มิเตอร์น้ำ"}ได้: ${rawVal}`);
     } catch {
-      toast.error("เกิดข้อผิดพลาดระหว่างอ่านรูปมิเตอร์");
+      toast.error("เกิดข้อผิดพลาดระหว่างอ่านรูปมิเตอร์ กรุณากรอกตัวเลขเอง");
     } finally {
       setReadingMeter(null);
     }
   };
 
-  // จัดการรายการค่าใช้จ่ายเพิ่มเติม
   const addExtraItem = () => {
-    setHistoryPrintBill(null);
-    setExtraItems((prev) => [
-      ...prev,
-      { id: crypto.randomUUID(), label: "", amount: "" },
-    ]);
+    markDirty();
+    setExtraItems((prev) => [...prev, { id: crypto.randomUUID(), label: "", amount: "" }]);
   };
 
   const updateExtraItem = (id: string, field: "label" | "amount", value: string) => {
-    setHistoryPrintBill(null);
+    markDirty();
     setExtraItems((prev) =>
       prev.map((item) => (item.id === id ? { ...item, [field]: value } : item))
     );
   };
 
   const removeExtraItem = (id: string) => {
-    setHistoryPrintBill(null);
+    markDirty();
     setExtraItems((prev) => prev.filter((item) => item.id !== id));
   };
 
-  // คำนวณยอดทั้งหมดแบบ Real-time
   const selectedRoom = rooms.find((x) => x.id === roomId);
   const isDaily = billingType === "daily";
+  const periodValue = isDaily ? periodDate : periodMonth;
+
+  // เช็กว่าห้องที่เลือกมีผู้เช็คอิน (active resident) อยู่ในระบบหรือไม่ (ข้อ 8.6)
+  const hasActiveCheckin = useMemo(() => {
+    if (!roomId) return false;
+    return residents.some((r) => r.room_id === roomId && r.is_active);
+  }, [residents, roomId]);
+
+  const canPrintCurrent = Boolean(historyPrintBill) || (isCurrentSaved && hasActiveCheckin);
 
   const waterUnits =
     !isDaily && waterMode === "meter"
@@ -281,19 +281,16 @@ export default function Billing() {
       ? elecUnits * Number(elecRate || 0)
       : Number(elecFlatFee || 0);
 
-  const extraTotal = extraItems.reduce(
-    (sum, item) => sum + Number(item.amount || 0),
-    0
-  );
+  const extraTotal = extraItems.reduce((sum, item) => sum + Number(item.amount || 0), 0);
+  const grandTotal = Number(roomCharge || 0) + waterTotal + elecTotal + extraTotal;
 
-  const grandTotal =
-    Number(roomCharge || 0) + waterTotal + elecTotal + extraTotal;
-
-  // บันทึกบิลลง Supabase
-  const handleCreateBill = async (e?: FormEvent, shouldPrint = false) => {
+  const handleCreateBill = async (e?: FormEvent) => {
     if (e) e.preventDefault();
     if (!dorm?.id) return;
-    if (!selectedRoom) return toast.error("กรุณาเลือกห้องก่อนบันทึก");
+    if (!selectedRoom) {
+      toast.error("กรุณาเลือกห้องพักก่อนบันทึกบิล");
+      return;
+    }
 
     const extraSummary = extraItems
       .filter((x) => x.label.trim() || Number(x.amount) > 0)
@@ -301,7 +298,7 @@ export default function Billing() {
       .join(", ");
 
     const combinedNote = [
-      isDaily ? "บิลรายวัน (กรอกค่าน้ำ-ค่าไฟเป็นราคา)" : "",
+      isDaily ? "บิลรายวัน" : "",
       !isDaily && elecMode === "flat" ? "ค่าไฟเหมาจ่าย" : "",
       !isDaily && waterMode === "flat" ? "ค่าน้ำเหมาจ่าย" : "",
       extraSummary ? `เพิ่มเติม: ${extraSummary}` : "",
@@ -318,7 +315,7 @@ export default function Billing() {
       room_no: selectedRoom.room_no,
       resident_name: residentName.trim() || null,
       billing_type: billingType,
-      billing_period: period.trim() || todayStr(),
+      billing_period: periodValue || todayStr(),
       room_charge: Number(roomCharge || 0),
       water_prev: !isDaily && waterMode === "meter" ? Number(waterPrev || 0) : 0,
       water_curr: !isDaily && waterMode === "meter" ? Number(waterCurr || 0) : 0,
@@ -336,23 +333,28 @@ export default function Billing() {
 
     if (error) return toast.error("ออกบิลไม่สำเร็จ: " + error.message);
 
-    toast.success(
-      `บันทึกบิลห้อง ${selectedRoom.room_no} ยอด ฿${grandTotal.toLocaleString()} แล้ว`
-    );
+    // ข้อ 8.4: ไม่ล้างข้อมูลหลังบันทึก เพื่อให้พิมพ์ PDF ต่อได้ทันทีและข้อมูลไม่หาย
+    setIsCurrentSaved(true);
+    toast.success(`บันทึกบิลห้อง ${selectedRoom.room_no} ยอด ฿${grandTotal.toLocaleString()} แล้ว`);
     loadData();
-
-    if (shouldPrint) {
-      setTimeout(() => window.print(), 150);
-    }
   };
 
-  // คัดลอกข้อความสรุปบิลส่งให้ผู้เช่าใน LINE
+  const handlePrintClick = () => {
+    if (!historyPrintBill && !hasActiveCheckin) {
+      toast.error("ห้องนี้ยังไม่ผ่านการเช็คอินในระบบ ไม่สามารถพิมพ์บิลได้");
+      return;
+    }
+    if (!historyPrintBill && !isCurrentSaved) {
+      toast.error("กรุณากด 'บันทึกบิลเข้าสู่ระบบ' ก่อนพิมพ์ / บันทึก PDF");
+      return;
+    }
+    window.print();
+  };
+
   const copyBillText = () => {
     const rNo = historyPrintBill ? historyPrintBill.room_no : selectedRoom?.room_no || "-";
     const rName = historyPrintBill ? historyPrintBill.resident_name : residentName;
-    const pText = historyPrintBill
-      ? fmtDMY(historyPrintBill.billing_period)
-      : fmtDMY(period);
+    const pText = historyPrintBill ? fmtDMY(historyPrintBill.billing_period) : fmtDMY(periodValue);
     const rChg = historyPrintBill ? historyPrintBill.room_charge : Number(roomCharge || 0);
     const wTot = historyPrintBill ? historyPrintBill.water_total : waterTotal;
     const eTot = historyPrintBill ? historyPrintBill.elec_total : elecTotal;
@@ -380,7 +382,6 @@ export default function Billing() {
     toast.success("คัดลอกข้อความบิลแล้ว นำไปวางส่งใน LINE ได้เลย");
   };
 
-  // สรุปยอดตามเดือนที่เลือก
   const monthBills = useMemo(() => {
     return bills.filter((b) => {
       const matchMonth = !selectedMonth || b.billing_period.startsWith(selectedMonth);
@@ -394,19 +395,6 @@ export default function Billing() {
     [monthBills]
   );
 
-  const staffSummary = useMemo(() => {
-    const map = new Map<string, { email: string; count: number; total: number }>();
-    for (const b of monthBills) {
-      const key = b.recorded_by_email || "ไม่ระบุผู้บันทึก";
-      const cur = map.get(key) ?? { email: key, count: 0, total: 0 };
-      cur.count += 1;
-      cur.total += Number(b.total_amount || 0);
-      map.set(key, cur);
-    }
-    return Array.from(map.values()).sort((a, b) => b.total - a.total);
-  }, [monthBills]);
-
-  // ข้อมูลที่จะแสดงในกล่องตัวอย่างบิลด้านขวา
   const preview = historyPrintBill
     ? {
         roomNo: historyPrintBill.room_no,
@@ -420,38 +408,27 @@ export default function Billing() {
         waterTotal: Number(historyPrintBill.water_total || 0),
         isWaterFlat:
           historyPrintBill.billing_type === "daily" ||
-          (historyPrintBill.water_prev === 0 &&
-            historyPrintBill.water_curr === 0 &&
-            historyPrintBill.water_total > 0),
+          (historyPrintBill.water_prev === 0 && historyPrintBill.water_curr === 0 && historyPrintBill.water_total > 0),
         elecPrev: historyPrintBill.elec_prev,
         elecCurr: historyPrintBill.elec_curr,
         elecRate: historyPrintBill.elec_rate,
         elecTotal: Number(historyPrintBill.elec_total || 0),
         isElecFlat:
           historyPrintBill.billing_type === "daily" ||
-          (historyPrintBill.elec_prev === 0 &&
-            historyPrintBill.elec_curr === 0 &&
-            historyPrintBill.elec_total > 0),
+          (historyPrintBill.elec_prev === 0 && historyPrintBill.elec_curr === 0 && historyPrintBill.elec_total > 0),
         extraItems:
           Number(historyPrintBill.other_fee || 0) > 0
-            ? [
-                {
-                  id: "hist",
-                  label: "ค่าใช้จ่ายอื่นๆ",
-                  amount: String(historyPrintBill.other_fee),
-                },
-              ]
+            ? [{ id: "hist", label: "ค่าใช้จ่ายอื่นๆ", amount: String(historyPrintBill.other_fee) }]
             : [],
         totalAmount: Number(historyPrintBill.total_amount || 0),
         note: historyPrintBill.note || "",
         dateStr: fmtDateTime(historyPrintBill.created_at),
-        staff: historyPrintBill.recorded_by_email || "",
       }
     : {
         roomNo: selectedRoom?.room_no || "—",
         residentName,
         billingType,
-        period: fmtDMY(period),
+        period: fmtDMY(periodValue),
         roomCharge: Number(roomCharge || 0),
         waterPrev: Number(waterPrev || 0),
         waterCurr: Number(waterCurr || 0),
@@ -467,51 +444,41 @@ export default function Billing() {
         totalAmount: grandTotal,
         note,
         dateStr: fmtDateTime(new Date().toISOString()),
-        staff: "",
       };
 
   return (
     <div className="space-y-10">
-      {/* Header */}
       <div>
         <h1 className="text-3xl font-extrabold text-slate-900">ออกบิล</h1>
       </div>
 
-      {/* =========================================================
-          ส่วนที่ 1: SPLIT SCREEN (ซ้าย: กรอกข้อมูล / ขวา: ตัวอย่างบิลจริง)
-         ========================================================= */}
       <div className="grid items-start gap-6 lg:grid-cols-12">
-        {/* ฝั่งซ้าย: ฟอร์มกรอกข้อมูล (7 คอลัมน์) */}
-        <form
-          onSubmit={(e) => handleCreateBill(e, false)}
-          onChange={() => {
-            if (historyPrintBill) setHistoryPrintBill(null);
-          }}
-          className="space-y-5 lg:col-span-7"
-        >
-          {/* การ์ด 1: ข้อมูลห้องและผู้เช่า */}
+        <form onSubmit={handleCreateBill} className="space-y-5 lg:col-span-7">
+          {/* การ์ด 1: เลือกห้องก่อน */}
           <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-4">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <h2 className="text-lg font-bold text-slate-900">1. ข้อมูลห้องพัก</h2>
               <div className="flex rounded-lg bg-slate-100 p-1 text-xs font-bold">
                 <button
                   type="button"
-                  onClick={() => setBillingType("monthly")}
+                  onClick={() => {
+                    markDirty();
+                    setBillingType("monthly");
+                  }}
                   className={`rounded-md px-3 py-1 transition ${
-                    billingType === "monthly"
-                      ? "bg-white text-indigo-600 shadow-sm"
-                      : "text-slate-600"
+                    billingType === "monthly" ? "bg-white text-indigo-600 shadow-sm" : "text-slate-600"
                   }`}
                 >
                   รายเดือน
                 </button>
                 <button
                   type="button"
-                  onClick={() => setBillingType("daily")}
+                  onClick={() => {
+                    markDirty();
+                    setBillingType("daily");
+                  }}
                   className={`rounded-md px-3 py-1 transition ${
-                    billingType === "daily"
-                      ? "bg-white text-indigo-600 shadow-sm"
-                      : "text-slate-600"
+                    billingType === "daily" ? "bg-white text-indigo-600 shadow-sm" : "text-slate-600"
                   }`}
                 >
                   รายวัน
@@ -535,6 +502,11 @@ export default function Billing() {
                     </option>
                   ))}
                 </select>
+                {roomId && !hasActiveCheckin && (
+                  <p className="mt-1 text-xs font-semibold text-rose-600">
+                    ⚠ ห้องนี้ยังไม่มีผู้เช็คอินในระบบ (ไม่สามารถพิมพ์บิลได้จนกว่าจะเช็คอิน)
+                  </p>
+                )}
               </div>
 
               <div>
@@ -543,40 +515,52 @@ export default function Billing() {
                   className="input h-11"
                   placeholder="ชื่อ-นามสกุลผู้พัก"
                   value={residentName}
-                  onChange={(e) => setResidentName(e.target.value)}
+                  onChange={(e) => {
+                    markDirty();
+                    setResidentName(e.target.value);
+                  }}
                 />
               </div>
 
               <div>
                 <label className="mb-1 block text-xs font-bold text-slate-600">
-                  {billingType === "daily" ? "วันที่เข้าพัก *" : "ประจำเดือน *"}
+                  {isDaily ? "วันที่เข้าพัก *" : "ประจำเดือน *"}
                 </label>
-                <div
-                  onClick={() => periodDateRef.current?.showPicker?.()}
-                  className="relative flex h-11 w-full cursor-pointer items-center justify-between rounded-xl border border-slate-200 bg-white px-3.5 text-sm font-semibold text-slate-900 hover:border-slate-300"
-                >
-                  <span>{fmtDMY(period)}</span>
-                  <CalendarDays className="h-5 w-5 text-slate-800" />
+                {isDaily ? (
                   <input
-                    ref={periodDateRef}
                     type="date"
-                    aria-label={billingType === "daily" ? "วันที่เข้าพัก" : "ประจำเดือน"}
-                    value={toIsoDate(period)}
-                    onChange={(e) => e.target.value && setPeriod(e.target.value)}
-                    className="sr-only"
+                    className="input h-11 bg-white font-semibold"
+                    value={periodDate}
+                    onChange={(e) => {
+                      markDirty();
+                      setPeriodDate(e.target.value);
+                    }}
+                    required
                   />
-                </div>
+                ) : (
+                  <input
+                    type="month"
+                    className="input h-11 bg-white font-semibold"
+                    value={periodMonth}
+                    onChange={(e) => {
+                      markDirty();
+                      setPeriodMonth(e.target.value);
+                    }}
+                    required
+                  />
+                )}
               </div>
 
               <div>
-                <label className="mb-1 block text-xs font-bold text-slate-600">
-                  ค่าเช่าห้อง (บาท)
-                </label>
+                <label className="mb-1 block text-xs font-bold text-slate-600">ค่าเช่าห้อง (บาท)</label>
                 <input
                   type="number"
                   className="input h-11 font-bold text-slate-900"
                   value={roomCharge}
-                  onChange={(e) => setRoomCharge(e.target.value)}
+                  onChange={(e) => {
+                    markDirty();
+                    setRoomCharge(e.target.value);
+                  }}
                 />
               </div>
             </div>
@@ -591,22 +575,24 @@ export default function Billing() {
                   <div className="flex rounded-lg bg-amber-100/80 p-0.5 text-xs font-bold">
                     <button
                       type="button"
-                      onClick={() => setElecMode("meter")}
+                      onClick={() => {
+                        markDirty();
+                        setElecMode("meter");
+                      }}
                       className={`rounded-md px-2.5 py-1 transition ${
-                        elecMode === "meter"
-                          ? "bg-white text-amber-800 shadow-sm"
-                          : "text-amber-900/70"
+                        elecMode === "meter" ? "bg-white text-amber-800 shadow-sm" : "text-amber-900/70"
                       }`}
                     >
                       ตามมิเตอร์
                     </button>
                     <button
                       type="button"
-                      onClick={() => setElecMode("flat")}
+                      onClick={() => {
+                        markDirty();
+                        setElecMode("flat");
+                      }}
                       className={`rounded-md px-2.5 py-1 transition ${
-                        elecMode === "flat"
-                          ? "bg-white text-amber-800 shadow-sm"
-                          : "text-amber-900/70"
+                        elecMode === "flat" ? "bg-white text-amber-800 shadow-sm" : "text-amber-900/70"
                       }`}
                     >
                       เหมาจ่าย
@@ -650,70 +636,70 @@ export default function Billing() {
             </div>
 
             {isDaily ? (
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-600">
-                  ค่าไฟฟ้า (บาท)
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  step="any"
-                  className="input h-11 bg-white font-bold"
-                  placeholder="0"
-                  value={dailyElecPrice}
-                  onChange={(e) => setDailyElecPrice(e.target.value)}
-                />
-              </div>
+              <input
+                type="number"
+                min={0}
+                step="any"
+                className="input h-11 bg-white font-bold"
+                placeholder="ค่าไฟฟ้า (บาท)"
+                value={dailyElecPrice}
+                onChange={(e) => {
+                  markDirty();
+                  setDailyElecPrice(e.target.value);
+                }}
+              />
             ) : elecMode === "meter" ? (
               <div className="grid grid-cols-3 gap-3">
                 <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-600">
-                    เลขครั้งก่อน
-                  </label>
+                  <label className="mb-1 block text-xs font-semibold text-slate-600">เลขครั้งก่อน</label>
                   <input
                     type="number"
                     className="input h-11 bg-white"
                     value={elecPrev}
-                    onChange={(e) => setElecPrev(e.target.value)}
+                    onChange={(e) => {
+                      markDirty();
+                      setElecPrev(e.target.value);
+                    }}
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-600">
-                    เลขครั้งนี้
-                  </label>
+                  <label className="mb-1 block text-xs font-semibold text-slate-600">เลขครั้งนี้</label>
                   <input
                     type="number"
                     className="input h-11 bg-white font-bold"
                     value={elecCurr}
-                    onChange={(e) => setElecCurr(e.target.value)}
+                    onChange={(e) => {
+                      markDirty();
+                      setElecCurr(e.target.value);
+                    }}
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-600">
-                    หน่วยละ (บาท)
-                  </label>
+                  <label className="mb-1 block text-xs font-semibold text-slate-600">หน่วยละ (บาท)</label>
                   <input
                     type="number"
                     className="input h-11 bg-white"
                     value={elecRate}
-                    onChange={(e) => setElecRate(e.target.value)}
+                    onChange={(e) => {
+                      markDirty();
+                      setElecRate(e.target.value);
+                    }}
                   />
                 </div>
               </div>
             ) : (
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-600">
-                  ยอดค่าไฟเหมาจ่าย (บาท)
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  step="any"
-                  className="input h-11 bg-white font-bold"
-                  value={elecFlatFee}
-                  onChange={(e) => setElecFlatFee(e.target.value)}
-                />
-              </div>
+              <input
+                type="number"
+                min={0}
+                step="any"
+                className="input h-11 bg-white font-bold"
+                placeholder="ยอดค่าไฟเหมาจ่าย (บาท)"
+                value={elecFlatFee}
+                onChange={(e) => {
+                  markDirty();
+                  setElecFlatFee(e.target.value);
+                }}
+              />
             )}
           </div>
 
@@ -726,22 +712,24 @@ export default function Billing() {
                   <div className="flex rounded-lg bg-sky-100/80 p-0.5 text-xs font-bold">
                     <button
                       type="button"
-                      onClick={() => setWaterMode("meter")}
+                      onClick={() => {
+                        markDirty();
+                        setWaterMode("meter");
+                      }}
                       className={`rounded-md px-2.5 py-1 transition ${
-                        waterMode === "meter"
-                          ? "bg-white text-sky-700 shadow-sm"
-                          : "text-sky-800/70"
+                        waterMode === "meter" ? "bg-white text-sky-700 shadow-sm" : "text-sky-800/70"
                       }`}
                     >
                       ตามมิเตอร์
                     </button>
                     <button
                       type="button"
-                      onClick={() => setWaterMode("flat")}
+                      onClick={() => {
+                        markDirty();
+                        setWaterMode("flat");
+                      }}
                       className={`rounded-md px-2.5 py-1 transition ${
-                        waterMode === "flat"
-                          ? "bg-white text-sky-700 shadow-sm"
-                          : "text-sky-800/70"
+                        waterMode === "flat" ? "bg-white text-sky-700 shadow-sm" : "text-sky-800/70"
                       }`}
                     >
                       เหมาจ่าย
@@ -785,72 +773,71 @@ export default function Billing() {
             </div>
 
             {isDaily ? (
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-600">
-                  ค่าน้ำประปา (บาท)
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  step="any"
-                  className="input h-11 bg-white font-bold"
-                  placeholder="0"
-                  value={dailyWaterPrice}
-                  onChange={(e) => setDailyWaterPrice(e.target.value)}
-                />
-              </div>
+              <input
+                type="number"
+                min={0}
+                step="any"
+                className="input h-11 bg-white font-bold"
+                placeholder="ค่าน้ำประปา (บาท)"
+                value={dailyWaterPrice}
+                onChange={(e) => {
+                  markDirty();
+                  setDailyWaterPrice(e.target.value);
+                }}
+              />
             ) : waterMode === "meter" ? (
               <div className="grid grid-cols-3 gap-3">
                 <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-600">
-                    เลขครั้งก่อน
-                  </label>
+                  <label className="mb-1 block text-xs font-semibold text-slate-600">เลขครั้งก่อน</label>
                   <input
                     type="number"
                     className="input h-11 bg-white"
                     value={waterPrev}
-                    onChange={(e) => setWaterPrev(e.target.value)}
+                    onChange={(e) => {
+                      markDirty();
+                      setWaterPrev(e.target.value);
+                    }}
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-600">
-                    เลขครั้งนี้
-                  </label>
+                  <label className="mb-1 block text-xs font-semibold text-slate-600">เลขครั้งนี้</label>
                   <input
                     type="number"
                     className="input h-11 bg-white font-bold"
                     value={waterCurr}
-                    onChange={(e) => setWaterCurr(e.target.value)}
+                    onChange={(e) => {
+                      markDirty();
+                      setWaterCurr(e.target.value);
+                    }}
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-600">
-                    หน่วยละ (บาท)
-                  </label>
+                  <label className="mb-1 block text-xs font-semibold text-slate-600">หน่วยละ (บาท)</label>
                   <input
                     type="number"
                     className="input h-11 bg-white"
                     value={waterRate}
-                    onChange={(e) => setWaterRate(e.target.value)}
+                    onChange={(e) => {
+                      markDirty();
+                      setWaterRate(e.target.value);
+                    }}
                   />
                 </div>
               </div>
             ) : (
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-600">
-                  ยอดค่าน้ำเหมาจ่าย (บาท)
-                </label>
-                <input
-                  type="number"
-                  className="input h-11 bg-white font-bold"
-                  value={waterFlatFee}
-                  onChange={(e) => setWaterFlatFee(e.target.value)}
-                />
-              </div>
+              <input
+                type="number"
+                className="input h-11 bg-white font-bold"
+                value={waterFlatFee}
+                onChange={(e) => {
+                  markDirty();
+                  setWaterFlatFee(e.target.value);
+                }}
+              />
             )}
           </div>
 
-          {/* การ์ด 4: ค่าใช้จ่ายอื่นๆ & ช่องทางชำระเงิน */}
+          {/* การ์ด 4: ค่าใช้จ่ายอื่นๆ */}
           <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-4">
             <div className="flex items-center justify-between">
               <h2 className="text-base font-bold text-slate-900">4. ค่าใช้จ่ายอื่นๆ & หมายเหตุ</h2>
@@ -893,44 +880,34 @@ export default function Billing() {
             )}
 
             <div className="grid gap-3 sm:grid-cols-2">
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-600">
-                  ชำระภายในวันที่ (ไม่บังคับ)
-                </label>
-                <input
-                  className="input h-10 text-sm"
-                  placeholder="เช่น วันที่ 5 ของเดือน"
-                  value={dueDate}
-                  onChange={(e) => setDueDate(e.target.value)}
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-600">
-                  หมายเหตุบนบิล
-                </label>
-                <input
-                  className="input h-10 text-sm"
-                  placeholder="ข้อความเพิ่มเติม..."
-                  value={note}
-                  onChange={(e) => setNote(e.target.value)}
-                />
-              </div>
-            </div>
-
-            <div>
-              <label className="mb-1 block text-xs font-semibold text-slate-600">
-                ช่องทางโอนเงิน / พร้อมเพย์ (จำไว้ให้อัตโนมัติ)
-              </label>
               <input
-                className="input h-10 text-sm bg-slate-50"
-                placeholder="เช่น กสิกรไทย 123-4-56789-0 ชื่อบัญชี หอพัก..."
-                value={bankInfo}
-                onChange={(e) => handleBankInfoChange(e.target.value)}
+                className="input h-10 text-sm"
+                placeholder="ชำระภายในวันที่ (ไม่บังคับ)"
+                value={dueDate}
+                onChange={(e) => {
+                  markDirty();
+                  setDueDate(e.target.value);
+                }}
+              />
+              <input
+                className="input h-10 text-sm"
+                placeholder="หมายเหตุบนบิล"
+                value={note}
+                onChange={(e) => {
+                  markDirty();
+                  setNote(e.target.value);
+                }}
               />
             </div>
+
+            <input
+              className="input h-10 text-sm bg-slate-50"
+              placeholder="ช่องทางโอนเงิน / พร้อมเพย์ (จำไว้ให้อัตโนมัติ)"
+              value={bankInfo}
+              onChange={(e) => handleBankInfoChange(e.target.value)}
+            />
           </div>
 
-          {/* ปุ่มบันทึกหลัก */}
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-slate-900 p-4 text-white shadow-md">
             <div>
               <div className="text-xs text-slate-400">ยอดรวมสุทธิ</div>
@@ -938,30 +915,26 @@ export default function Billing() {
                 ฿{grandTotal.toLocaleString()}
               </div>
             </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="submit"
-                disabled={saving}
-                className="flex items-center gap-1.5 rounded-xl bg-emerald-500 px-5 py-3 text-sm font-extrabold text-white hover:bg-emerald-600 disabled:opacity-50"
-              >
-                <CheckCircle2 className="h-4 w-4" />
-                {saving ? "กำลังบันทึก..." : "บันทึกบิลเข้าสู่ระบบ"}
-              </button>
-            </div>
+            <button
+              type="submit"
+              disabled={saving || !roomId}
+              className="flex items-center gap-1.5 rounded-xl bg-emerald-500 px-5 py-3 text-sm font-extrabold text-white hover:bg-emerald-600 disabled:opacity-50"
+            >
+              <CheckCircle2 className="h-4 w-4" />
+              {saving ? "กำลังบันทึก..." : isCurrentSaved ? "บันทึกแล้ว (กดบันทึกซ้ำได้)" : "บันทึกบิลเข้าสู่ระบบ"}
+            </button>
           </div>
         </form>
 
-        {/* ฝั่งขวา: LIVE PREVIEW ตัวอย่างบิลจริง (5 คอลัมน์) */}
+        {/* ฝั่งขวา: LIVE PREVIEW */}
         <div className="lg:col-span-5 lg:sticky lg:top-6 space-y-3">
-          <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white p-1.5 shadow-sm">
+          <div className="rounded-xl border border-slate-200 bg-white p-1.5 shadow-sm">
             <div className="grid w-full grid-cols-2 gap-1">
               <button
                 type="button"
                 onClick={() => setDocMode("invoice")}
                 className={`rounded-lg py-2 text-sm font-bold transition ${
-                  docMode === "invoice"
-                    ? "bg-indigo-600 text-white shadow-sm"
-                    : "text-slate-600 hover:bg-slate-50"
+                  docMode === "invoice" ? "bg-indigo-600 text-white shadow-sm" : "text-slate-600"
                 }`}
               >
                 ใบแจ้งค่าเช่า
@@ -970,9 +943,7 @@ export default function Billing() {
                 type="button"
                 onClick={() => setDocMode("receipt")}
                 className={`rounded-lg py-2 text-sm font-bold transition ${
-                  docMode === "receipt"
-                    ? "bg-emerald-600 text-white shadow-sm"
-                    : "text-slate-600 hover:bg-slate-50"
+                  docMode === "receipt" ? "bg-emerald-600 text-white shadow-sm" : "text-slate-600"
                 }`}
               >
                 ใบเสร็จรับเงิน
@@ -980,121 +951,54 @@ export default function Billing() {
             </div>
           </div>
 
-          {historyPrintBill && (
-            <div className="flex items-center justify-between rounded-lg bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-800 border border-amber-200">
-              <span>กำลังแสดงบิลย้อนหลังของห้อง {historyPrintBill.room_no}</span>
-              <button
-                type="button"
-                onClick={() => setHistoryPrintBill(null)}
-                className="underline hover:text-amber-950"
-              >
-                กลับไปบิลปัจจุบัน
-              </button>
-            </div>
-          )}
-
-          <div
-            id="printable-bill"
-            className="rounded-2xl border border-slate-200 bg-white p-6 shadow-md text-slate-900"
-          >
+          <div id="printable-bill" className="rounded-2xl border border-slate-200 bg-white p-6 shadow-md text-slate-900">
             <div className="flex items-start justify-between border-b-2 border-slate-800 pb-4">
               <div>
-                <div className="text-lg font-extrabold text-slate-900">
-                  {(dorm as { name?: string })?.name || "หอพัก / อพาร์ตเมนต์"}
-                </div>
-                <span
-                  className={`mt-1 inline-block rounded px-2 py-0.5 text-xs font-bold ${
-                    docMode === "invoice"
-                      ? "bg-indigo-50 text-indigo-700"
-                      : "bg-emerald-50 text-emerald-700"
-                  }`}
-                >
+                <div className="text-lg font-extrabold">{(dorm as { name?: string })?.name || "หอพัก"}</div>
+                <span className="mt-1 inline-block rounded bg-indigo-50 px-2 py-0.5 text-xs font-bold text-indigo-700">
                   {docMode === "invoice" ? "ใบแจ้งค่าเช่า / INVOICE" : "ใบเสร็จรับเงิน / RECEIPT"}
                 </span>
               </div>
               <div className="text-right">
-                <div className="text-xl font-extrabold text-slate-900">
-                  ห้อง {preview.roomNo}
-                </div>
+                <div className="text-xl font-extrabold">ห้อง {preview.roomNo}</div>
                 <div className="text-xs font-semibold text-slate-600">
                   งวด: {preview.period} ({preview.billingType === "daily" ? "รายวัน" : "รายเดือน"})
                 </div>
-                <div className="text-[11px] text-slate-400 mt-0.5">{preview.dateStr}</div>
+                <div className="text-[11px] text-slate-400">{preview.dateStr}</div>
               </div>
             </div>
 
-            <div className="my-3 flex justify-between text-xs text-slate-700">
-              <div>
-                <span className="text-slate-500">ผู้เช่า: </span>
-                <span className="font-bold">{preview.residentName || "—"}</span>
-              </div>
-              {dueDate && !historyPrintBill && docMode === "invoice" && (
-                <div className="text-rose-600 font-semibold">ชำระภายใน: {dueDate}</div>
-              )}
+            <div className="my-3 text-xs text-slate-700">
+              <span className="text-slate-500">ผู้เช่า: </span>
+              <span className="font-bold">{preview.residentName || "—"}</span>
             </div>
 
             <table className="w-full border-collapse text-sm">
               <thead>
-                <tr className="border-y border-slate-200 bg-slate-50/70 text-xs font-bold text-slate-600">
+                <tr className="border-y border-slate-200 bg-slate-50 text-xs font-bold text-slate-600">
                   <th className="py-2 pl-2 text-left">รายการ</th>
-                  <th className="py-2 text-right">รายละเอียด</th>
                   <th className="py-2 pr-2 text-right">จำนวนเงิน</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 <tr>
-                  <td className="py-2.5 pl-2 font-semibold">ค่าเช่าห้อง</td>
-                  <td className="py-2.5 text-right text-xs text-slate-500">
-                    {preview.billingType === "daily" ? "รายวัน" : "รายเดือน"}
-                  </td>
-                  <td className="py-2.5 pr-2 text-right font-bold">
-                    {preview.roomCharge.toLocaleString()}
-                  </td>
+                  <td className="py-2 pl-2">ค่าเช่าห้อง</td>
+                  <td className="py-2 pr-2 text-right font-bold">{preview.roomCharge.toLocaleString()}</td>
                 </tr>
-
                 <tr>
-                  <td className="py-2.5 pl-2 font-semibold">ค่าไฟฟ้า</td>
-                  <td className="py-2.5 text-right text-xs text-slate-500">
-                    {preview.billingType === "daily"
-                      ? "รายวัน"
-                      : preview.isElecFlat
-                        ? "เหมาจ่าย"
-                        : `${preview.elecPrev}→${preview.elecCurr} (${Math.max(
-                            0,
-                            preview.elecCurr - preview.elecPrev
-                          )} หน่วย × ฿${preview.elecRate})`}
-                  </td>
-                  <td className="py-2.5 pr-2 text-right font-bold">
-                    {preview.elecTotal.toLocaleString()}
-                  </td>
+                  <td className="py-2 pl-2">ค่าไฟฟ้า</td>
+                  <td className="py-2 pr-2 text-right font-bold">{preview.elecTotal.toLocaleString()}</td>
                 </tr>
-
                 <tr>
-                  <td className="py-2.5 pl-2 font-semibold">ค่าน้ำประปา</td>
-                  <td className="py-2.5 text-right text-xs text-slate-500">
-                    {preview.billingType === "daily"
-                      ? "รายวัน"
-                      : preview.isWaterFlat
-                        ? "เหมาจ่าย"
-                        : `${preview.waterPrev}→${preview.waterCurr} (${Math.max(
-                            0,
-                            preview.waterCurr - preview.waterPrev
-                          )} หน่วย × ฿${preview.waterRate})`}
-                  </td>
-                  <td className="py-2.5 pr-2 text-right font-bold">
-                    {preview.waterTotal.toLocaleString()}
-                  </td>
+                  <td className="py-2 pl-2">ค่าน้ำประปา</td>
+                  <td className="py-2 pr-2 text-right font-bold">{preview.waterTotal.toLocaleString()}</td>
                 </tr>
-
                 {preview.extraItems.map(
                   (item) =>
                     (item.label || Number(item.amount) > 0) && (
                       <tr key={item.id}>
-                        <td className="py-2.5 pl-2 font-semibold">{item.label || "อื่นๆ"}</td>
-                        <td className="py-2.5 text-right text-xs text-slate-500">เพิ่มเติม</td>
-                        <td className="py-2.5 pr-2 text-right font-bold">
-                          {Number(item.amount || 0).toLocaleString()}
-                        </td>
+                        <td className="py-2 pl-2">{item.label || "อื่นๆ"}</td>
+                        <td className="py-2 pr-2 text-right font-bold">{Number(item.amount || 0).toLocaleString()}</td>
                       </tr>
                     )
                 )}
@@ -1102,36 +1006,10 @@ export default function Billing() {
             </table>
 
             <div className="mt-3 flex items-center justify-between border-t-2 border-slate-800 pt-3">
-              <span className="text-sm font-extrabold text-slate-800">ยอดรวมสุทธิ</span>
+              <span className="text-sm font-extrabold">ยอดรวมสุทธิ</span>
               <span className="text-2xl font-extrabold text-indigo-700">
                 ฿{preview.totalAmount.toLocaleString()}
               </span>
-            </div>
-
-            {bankInfo && (
-              <div className="mt-4 rounded-xl bg-slate-50 p-3 text-xs text-slate-700 border border-slate-100">
-                <div className="font-bold text-slate-800 mb-0.5">ช่องทางชำระเงิน:</div>
-                <div className="whitespace-pre-line">{bankInfo}</div>
-              </div>
-            )}
-
-            {preview.note && (
-              <div className="mt-2 text-xs text-slate-500">
-                <span className="font-semibold">หมายเหตุ:</span> {preview.note}
-              </div>
-            )}
-
-            <div className="mt-6 grid grid-cols-2 gap-6 pt-4 text-center text-xs text-slate-500">
-              <div>
-                <div className="border-b border-dotted border-slate-400 pb-6" />
-                <div className="mt-1.5">ผู้จัดทำบิล</div>
-              </div>
-              <div>
-                <div className="border-b border-dotted border-slate-400 pb-6" />
-                <div className="mt-1.5">
-                  {docMode === "invoice" ? "ผู้รับใบแจ้งหนี้" : "ผู้รับเงิน / ผู้เช่า"}
-                </div>
-              </div>
             </div>
           </div>
 
@@ -1146,29 +1024,29 @@ export default function Billing() {
             </button>
             <button
               type="button"
-              onClick={() => window.print()}
-              className="flex items-center justify-center gap-1.5 rounded-xl bg-indigo-600 py-2.5 text-sm font-bold text-white shadow-sm hover:bg-indigo-700"
+              onClick={handlePrintClick}
+              disabled={!canPrintCurrent}
+              className="flex items-center justify-center gap-1.5 rounded-xl bg-indigo-600 py-2.5 text-sm font-bold text-white shadow-sm hover:bg-indigo-700 disabled:bg-slate-300 disabled:cursor-not-allowed"
             >
-              <Printer className="h-4 w-4" />
+              {canPrintCurrent ? <Printer className="h-4 w-4" /> : <Lock className="h-4 w-4" />}
               พิมพ์ / บันทึก PDF
             </button>
           </div>
+          {!canPrintCurrent && (
+            <p className="text-center text-xs font-semibold text-amber-700">
+              {!hasActiveCheckin && roomId
+                ? "ต้องเช็คอินห้องนี้ในระบบก่อนจึงจะพิมพ์บิลได้"
+                : "กรุณากด 'บันทึกบิลเข้าสู่ระบบ' ก่อนกดพิมพ์ PDF"}
+            </p>
+          )}
         </div>
       </div>
 
-      {/* =========================================================
-          ส่วนที่ 2: สรุปยอดขายรายเดือน & ประวัติบิลย้อนหลัง
-         ========================================================= */}
+      {/* สรุปยอดและประวัติบิล */}
       <div className="space-y-5 border-t border-slate-200 pt-8 print:hidden">
         <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h2 className="text-2xl font-extrabold text-slate-900">สรุปยอดและประวัติบิล</h2>
-            <p className="text-sm text-slate-500">
-              ดูยอดขายรายเดือน แยกตามพนักงาน หรือกดพิมพ์บิลย้อนหลังได้
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
+          <h2 className="text-2xl font-extrabold text-slate-900">สรุปยอดและประวัติบิล</h2>
+          <div className="flex gap-2">
             <input
               type="month"
               className="input h-10 bg-white text-sm font-semibold"
@@ -1190,94 +1068,50 @@ export default function Billing() {
         <div className="grid gap-4 sm:grid-cols-3">
           <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
             <div className="text-xs font-bold text-slate-500">จำนวนบิลที่ออก</div>
-            <div className="mt-1 text-3xl font-extrabold text-slate-900">
-              {monthBills.length} <span className="text-sm font-normal text-slate-500">ใบ</span>
-            </div>
+            <div className="mt-1 text-3xl font-extrabold">{monthBills.length} ใบ</div>
           </div>
           <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:col-span-2">
-            <div className="text-xs font-bold text-slate-500">ยอดรวมบิลทั้งหมด</div>
+            <div className="text-xs font-bold text-slate-500">ยอดรวมรายได้บิลทั้งหมด</div>
             <div className="mt-1 text-3xl font-extrabold text-emerald-600">
               ฿{totalSales.toLocaleString()}
             </div>
           </div>
         </div>
 
-        {staffSummary.length > 0 && (
-          <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-            <div className="mb-2 text-xs font-bold text-slate-500">ยอดแยกตามผู้บันทึก</div>
-            <div className="flex flex-wrap gap-2">
-              {staffSummary.map((s) => (
-                <span
-                  key={s.email}
-                  className="rounded-xl bg-slate-100 px-3 py-1.5 text-xs font-semibold text-slate-700"
-                >
-                  {s.email}: <b>{s.count}</b> บิล (฿{s.total.toLocaleString()})
-                </span>
-              ))}
-            </div>
-          </div>
-        )}
-
         <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white shadow-sm">
-          <table className="w-full min-w-[780px] border-collapse text-left text-sm">
+          <table className="w-full min-w-[700px] border-collapse text-left text-sm">
             <thead>
               <tr className="bg-slate-900 text-xs font-bold text-white">
                 <th className="px-4 py-3">งวด/วันที่</th>
                 <th className="px-4 py-3">ห้อง</th>
                 <th className="px-4 py-3">ผู้เช่า</th>
-                <th className="px-4 py-3">ประเภท</th>
-                <th className="px-4 py-3 text-right">ค่าห้อง</th>
-                <th className="px-4 py-3 text-right">ค่าน้ำ</th>
-                <th className="px-4 py-3 text-right">ค่าไฟ</th>
                 <th className="px-4 py-3 text-right">ยอดรวม</th>
-                <th className="px-4 py-3 text-center">ดู/พิมพ์</th>
+                <th className="px-4 py-3 text-center">เปิดบิล</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {monthBills.length === 0 ? (
-                <tr>
-                  <td colSpan={9} className="p-8 text-center text-slate-400">
-                    ไม่มีรายการบิลในช่วงที่เลือก
+              {monthBills.map((b) => (
+                <tr key={b.id} className="hover:bg-slate-50">
+                  <td className="px-4 py-3">{fmtDMY(b.billing_period)}</td>
+                  <td className="px-4 py-3 font-bold">{b.room_no}</td>
+                  <td className="px-4 py-3">{b.resident_name || "—"}</td>
+                  <td className="px-4 py-3 text-right font-extrabold text-emerald-700">
+                    ฿{Number(b.total_amount).toLocaleString()}
+                  </td>
+                  <td className="px-4 py-3 text-center">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setHistoryPrintBill(b);
+                        window.scrollTo({ top: 0, behavior: "smooth" });
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs font-bold hover:bg-indigo-50 hover:text-indigo-700"
+                    >
+                      <FileText className="h-3.5 w-3.5" /> เปิดบิล
+                    </button>
                   </td>
                 </tr>
-              ) : (
-                monthBills.map((b) => (
-                  <tr key={b.id} className="hover:bg-slate-50">
-                    <td className="px-4 py-3 font-medium">{fmtDMY(b.billing_period)}</td>
-                    <td className="px-4 py-3 font-bold">{b.room_no}</td>
-                    <td className="px-4 py-3">{b.resident_name || "—"}</td>
-                    <td className="px-4 py-3">
-                      <span
-                        className={`rounded px-2 py-0.5 text-xs font-bold ${
-                          b.billing_type === "daily"
-                            ? "bg-amber-100 text-amber-800"
-                            : "bg-indigo-100 text-indigo-800"
-                        }`}
-                      >
-                        {b.billing_type === "daily" ? "รายวัน" : "รายเดือน"}
-                      </span>
-                    </td>
-                    <td className="px-4 py-3 text-right">{Number(b.room_charge).toLocaleString()}</td>
-                    <td className="px-4 py-3 text-right">{Number(b.water_total).toLocaleString()}</td>
-                    <td className="px-4 py-3 text-right">{Number(b.elec_total).toLocaleString()}</td>
-                    <td className="px-4 py-3 text-right font-extrabold text-emerald-700">
-                      ฿{Number(b.total_amount).toLocaleString()}
-                    </td>
-                    <td className="px-4 py-3 text-center">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setHistoryPrintBill(b);
-                          window.scrollTo({ top: 0, behavior: "smooth" });
-                        }}
-                        className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs font-bold text-slate-700 hover:bg-indigo-50 hover:text-indigo-700"
-                      >
-                        <FileText className="h-3.5 w-3.5" /> เปิดบิล
-                      </button>
-                    </td>
-                  </tr>
-                ))
-              )}
+              ))}
             </tbody>
           </table>
         </div>
