@@ -29,6 +29,8 @@ interface Stay {
   move_out_date: string | null;
 }
 
+type RateMode = "daily" | "monthly" | "yearly";
+
 const field =
   "h-14 w-full rounded-2xl border border-slate-200 bg-white px-4 text-lg text-slate-900 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-100";
 const label = "mb-1.5 block text-base font-bold text-slate-800";
@@ -41,6 +43,34 @@ const fmtDMY = (iso: string | null | undefined) => {
 };
 
 const normalizePhone = (v: string) => v.replace(/\D/g, "").slice(0, 10);
+
+// เรียง 1/1, 2/1, 3/1, 1/2, 2/2, 3/2 (เลขหลัง / ก่อน แล้วตามด้วยเลขหน้า /)
+const compareRoomNo = (a: string, b: string) => {
+  const [frontA = "", backA = ""] = a.split("/");
+  const [frontB = "", backB = ""] = b.split("/");
+  const backCmp = backA.localeCompare(backB, undefined, { numeric: true, sensitivity: "base" });
+  if (backCmp !== 0) return backCmp;
+  return frontA.localeCompare(frontB, undefined, { numeric: true, sensitivity: "base" });
+};
+
+const addMonthsIso = (iso: string, months: number) => {
+  const [y, m, d] = iso.split("-").map(Number);
+  if (!y || !m || !d) return iso;
+  const idx = m - 1 + months;
+  const ty = y + Math.floor(idx / 12);
+  const tm = ((idx % 12) + 12) % 12;
+  const maxDay = new Date(Date.UTC(ty, tm + 1, 0)).getUTCDate();
+  return new Date(Date.UTC(ty, tm, Math.min(d, maxDay))).toISOString().slice(0, 10);
+};
+
+const diffMonthsApprox = (startIso: string, endIso: string) => {
+  const [sy, sm, sd] = startIso.split("-").map(Number);
+  const [ey, em, ed] = endIso.split("-").map(Number);
+  if (!sy || !sm || !sd || !ey || !em || !ed) return 1;
+  let months = (ey - sy) * 12 + (em - sm);
+  if (ed < sd) months -= 1;
+  return Math.max(1, months);
+};
 
 export default function Residents() {
   const { dorm } = useDorm();
@@ -64,6 +94,11 @@ export default function Residents() {
   const [guests, setGuests] = useState(draft?.guests || "1");
   const [checkinDate, setCheckinDate] = useState(searchParams.get("checkin") || draft?.checkin || todayStr());
   const [checkoutDate, setCheckoutDate] = useState(searchParams.get("checkout") || draft?.checkout || "");
+
+  const [rateMode, setRateMode] = useState<RateMode>("monthly");
+  const [monthsCount, setMonthsCount] = useState("1");
+  const [yearsCount, setYearsCount] = useState("1");
+
   const [price, setPrice] = useState(roomParam && draft && roomParam !== draft.room ? "" : draft?.price ?? "");
   const [payment, setPayment] = useState<PaymentStatus>(draft?.payment ?? "full");
   const [deposit, setDeposit] = useState(draft?.deposit ?? "");
@@ -82,9 +117,7 @@ export default function Residents() {
         .eq("dorm_id", dorm.id)
         .eq("is_active", true),
     ]);
-    setRooms(
-      ((r.data as Room[]) ?? []).sort((a, b) => a.room_no.localeCompare(b.room_no, "th", { numeric: true }))
-    );
+    setRooms(((r.data as Room[]) ?? []).sort((a, b) => compareRoomNo(a.room_no, b.room_no)));
     setStays((p.data as Stay[]) ?? []);
   }, [dorm]);
 
@@ -121,6 +154,7 @@ export default function Residents() {
     clearDraft();
     setSelectedRoomId(""); setFullName(""); setPhone(""); setGuests("1");
     setCheckinDate(todayStr()); setCheckoutDate(""); setPrice("");
+    setRateMode("monthly"); setMonthsCount("1"); setYearsCount("1");
     setPayment("full"); setDeposit(""); setSlip(null); setNote("");
     setRestored(false);
     setTimeout(() => { submittedRef.current = false; }, 0);
@@ -130,39 +164,61 @@ export default function Residents() {
   const nights = datesOk ? nightsBetween(checkinDate, checkoutDate) : 0;
   const selectedRoom = useMemo(() => rooms.find((x) => x.id === selectedRoomId), [rooms, selectedRoomId]);
 
-  const computeRoomPrice = useCallback(
-    (rm: Room | undefined, nightCount: number) => {
-      if (!rm || rm.monthly_rent <= 0) return "";
-      if (rm.rental_type === "daily" && nightCount > 0) {
-        return String(rm.monthly_rent * nightCount);
-      }
-      return String(rm.monthly_rent);
-    },
-    []
-  );
+  const effectiveMonths = useMemo(() => {
+    if (rateMode === "yearly") return Math.max(1, Number(yearsCount) || 1) * 12;
+    if (rateMode === "monthly") {
+      const manual = Math.max(1, Number(monthsCount) || 1);
+      if (datesOk && nights >= 28) return Math.max(manual, diffMonthsApprox(checkinDate, checkoutDate));
+      return manual;
+    }
+    return 0;
+  }, [rateMode, yearsCount, monthsCount, datesOk, nights, checkinDate, checkoutDate]);
+
+  const computedPrice = useMemo(() => {
+    if (!selectedRoom || selectedRoom.monthly_rent <= 0) return null;
+    if (rateMode === "daily") {
+      return nights > 0 ? selectedRoom.monthly_rent * nights : selectedRoom.monthly_rent;
+    }
+    return selectedRoom.monthly_rent * effectiveMonths;
+  }, [selectedRoom, rateMode, nights, effectiveMonths]);
 
   const handleSelectRoom = (id: string) => {
     priceTouchedRef.current = false;
     setSelectedRoomId(id);
     const rm = rooms.find((x) => x.id === id);
-    setPrice(computeRoomPrice(rm, nights));
+    if (!rm) return;
+    const nextMode: RateMode = rm.rental_type === "daily" ? "daily" : "monthly";
+    setRateMode(nextMode);
+    if (rm.monthly_rent > 0) {
+      if (nextMode === "daily") {
+        setPrice(String(nights > 0 ? rm.monthly_rent * nights : rm.monthly_rent));
+      } else {
+        setPrice(String(rm.monthly_rent * Math.max(1, Number(monthsCount) || 1)));
+      }
+    } else {
+      setPrice("");
+    }
   };
 
+  // อัปเดตราคาอัตโนมัติเฉพาะตอนที่ผู้ใช้ยังไม่แก้ราคาเอง
   useEffect(() => {
-    const q = searchParams.get("room");
-    if (q && rooms.length > 0 && price === "" && !priceTouchedRef.current) {
-      const rm = rooms.find((x) => x.id === q);
-      if (rm && rm.monthly_rent > 0) setPrice(computeRoomPrice(rm, nights));
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rooms]);
+    if (priceTouchedRef.current || computedPrice === null) return;
+    setPrice(String(computedPrice));
+  }, [computedPrice]);
 
-  useEffect(() => {
-    if (!selectedRoom || priceTouchedRef.current) return;
-    if (selectedRoom.rental_type === "daily" && nights > 0 && selectedRoom.monthly_rent > 0) {
-      setPrice(String(selectedRoom.monthly_rent * nights));
+  const applyContractMonths = (months: number) => {
+    priceTouchedRef.current = false;
+    if (months >= 12 && months % 12 === 0) {
+      setRateMode("yearly");
+      setYearsCount(String(months / 12));
+    } else {
+      setRateMode("monthly");
+      setMonthsCount(String(months));
     }
-  }, [selectedRoom, nights]);
+    if (checkinDate) {
+      setCheckoutDate(addMonthsIso(checkinDate, months));
+    }
+  };
 
   useEffect(() => {
     if (!slip || !slip.type.startsWith("image/")) { setSlipPreview(null); return; }
@@ -214,10 +270,16 @@ export default function Residents() {
     if (checkoutDate <= checkinDate) return toast.error("วันที่ออกต้องหลังวันที่เข้า");
     if (!selectedRoomId) return toast.error("กรุณาเลือกห้องพัก");
     if (conflict) return toast.error("ห้องนี้ไม่ว่างในช่วงวันที่เลือก");
-    if (!phoneValid) return toast.error("กรุณากรอกเบอร์โทรศัพท์ให้ครบ 10 หลัก");
+    if (!phoneValid) return toast.error("กรุณากรอกเบอร์โทรศัพท์ให้ครบพอดี 10 หลัก");
 
     const rm = rooms.find((x) => x.id === selectedRoomId);
     const guestLabel = fullName.trim() || `ผู้พักห้อง ${rm?.room_no ?? ""}`;
+    const modeNote =
+      rateMode === "daily"
+        ? `คิดราคา: รายวัน (${nights} คืน)`
+        : rateMode === "yearly"
+          ? `คิดราคา: รายปี (${Math.max(1, Number(yearsCount) || 1)} ปี / ${effectiveMonths} เดือน)`
+          : `คิดราคา: รายเดือน (${effectiveMonths} เดือน)`;
 
     setBusy(true);
 
@@ -246,7 +308,7 @@ export default function Residents() {
       payment_status: payment,
       deposit_amount: payment === "deposit" && deposit ? Number(deposit) : null,
       slip_path: slipPath,
-      note: note.trim() || null,
+      note: [modeNote, note.trim()].filter(Boolean).join(" | ") || null,
     });
     setBusy(false);
 
@@ -322,22 +384,33 @@ export default function Residents() {
                 required
                 min={checkinDate ? addDays(checkinDate, 1) : undefined}
                 value={checkoutDate}
-                onChange={(e) => setCheckoutDate(e.target.value)}
+                onChange={(e) => {
+                  priceTouchedRef.current = false;
+                  setCheckoutDate(e.target.value);
+                }}
                 className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
               />
             </div>
           </div>
         </div>
-        {datesOk && (
-          <p className="text-sm text-slate-600">
-            พัก {nights} คืน
-            {selectedRoom?.rental_type === "daily" && selectedRoom.monthly_rent > 0
-              ? ` (฿${selectedRoom.monthly_rent.toLocaleString()} × ${nights} คืน = ฿${(selectedRoom.monthly_rent * nights).toLocaleString()})`
-              : ""}
-          </p>
-        )}
 
-        {/* ห้อง */}
+        {/* ปุ่มลัดสัญญารายเดือน / รายปี */}
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs font-bold text-slate-500">สัญญาเร็ว:</span>
+          {[1, 3, 6, 12].map((m) => (
+            <button
+              key={m}
+              type="button"
+              onClick={() => applyContractMonths(m)}
+              className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-700 hover:border-blue-500 hover:bg-blue-50 hover:text-blue-700"
+            >
+              {m === 12 ? "1 ปี (12 เดือน)" : `${m} เดือน`}
+            </button>
+          ))}
+          {datesOk && <span className="ml-auto text-sm text-slate-600">พัก {nights} คืน</span>}
+        </div>
+
+        {/* ห้อง (เรียง 1/1, 2/1, 3/1, 1/2, 2/2, 3/2) */}
         <div>
           <label className={label} htmlFor="room">
             ห้องพัก <span className="text-rose-600">*</span>
@@ -392,17 +465,18 @@ export default function Residents() {
               type="tel"
               inputMode="numeric"
               pattern="\d{10}"
+              minLength={10}
+              maxLength={10}
               required
               autoComplete="tel-national"
-              maxLength={10}
               className={field}
-              placeholder="08xxxxxxxx (10 หลัก)"
+              placeholder="08xxxxxxxx (พอดี 10 หลัก)"
               value={phone}
               onChange={(e) => setPhone(normalizePhone(e.target.value))}
             />
             {phone.length > 0 && !phoneValid && (
               <p className="mt-1 text-xs font-semibold text-rose-600">
-                กรอกเบอร์โทรให้ครบ 10 หลัก (ขาดอีก {10 - phone.length} ตัว)
+                ต้องกรอกให้ครบพอดี 10 หลัก (ขาดอีก {10 - phone.length} ตัว)
               </p>
             )}
           </div>
@@ -421,21 +495,108 @@ export default function Residents() {
           </div>
         </div>
 
-        {/* ราคา + การชำระเงิน */}
-        <div>
-          <label className={label} htmlFor="price">ราคา (บาท)</label>
-          <input
-            id="price"
-            type="number"
-            min={0}
-            className={field}
-            placeholder="ราคา"
-            value={price}
-            onChange={(e) => {
-              priceTouchedRef.current = true;
-              setPrice(e.target.value);
-            }}
-          />
+        {/* โหมดคิดราคา + ราคา (คำนวณอัตโนมัติ แต่แก้เองได้) */}
+        <div className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50/70 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-sm font-bold text-slate-800">รูปแบบการคิดค่าห้อง</span>
+            <div className="flex rounded-xl bg-slate-200/70 p-1 text-xs font-bold">
+              {(["daily", "monthly", "yearly"] as RateMode[]).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => {
+                    priceTouchedRef.current = false;
+                    setRateMode(m);
+                  }}
+                  className={`rounded-lg px-3 py-1.5 transition ${
+                    rateMode === m ? "bg-white text-blue-700 shadow-sm" : "text-slate-600"
+                  }`}
+                >
+                  {m === "daily" ? "รายวัน" : m === "monthly" ? "รายเดือน" : "รายปี"}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {rateMode === "monthly" && (
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs font-bold text-slate-600">จำนวนเดือนที่คูณ</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={60}
+                  className={field}
+                  value={monthsCount}
+                  onChange={(e) => {
+                    priceTouchedRef.current = false;
+                    setMonthsCount(e.target.value);
+                  }}
+                />
+              </div>
+              <div className="flex items-end pb-2 text-xs text-slate-600">
+                {selectedRoom
+                  ? `ฐานค่าห้อง ฿${selectedRoom.monthly_rent.toLocaleString()} × ${effectiveMonths} เดือน`
+                  : "เลือกห้องเพื่อดูฐานค่าห้อง"}
+              </div>
+            </div>
+          )}
+
+          {rateMode === "yearly" && (
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs font-bold text-slate-600">จำนวนปีที่คูณ</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={10}
+                  className={field}
+                  value={yearsCount}
+                  onChange={(e) => {
+                    priceTouchedRef.current = false;
+                    setYearsCount(e.target.value);
+                  }}
+                />
+              </div>
+              <div className="flex items-end pb-2 text-xs text-slate-600">
+                {selectedRoom
+                  ? `ฐานค่าห้อง ฿${selectedRoom.monthly_rent.toLocaleString()} × ${effectiveMonths} เดือน (${Math.max(1, Number(yearsCount) || 1)} ปี)`
+                  : "เลือกห้องเพื่อดูฐานค่าห้อง"}
+              </div>
+            </div>
+          )}
+
+          <div>
+            <div className="mb-1.5 flex items-center justify-between">
+              <label className="text-base font-bold text-slate-800" htmlFor="price">
+                ราคา (บาท)
+              </label>
+              {computedPrice !== null && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    priceTouchedRef.current = false;
+                    setPrice(String(computedPrice));
+                  }}
+                  className="text-xs font-bold text-blue-600 hover:underline"
+                >
+                  คำนวณอัตโนมัติใหม่ (฿{computedPrice.toLocaleString()})
+                </button>
+              )}
+            </div>
+            <input
+              id="price"
+              type="number"
+              min={0}
+              className={field}
+              placeholder="ราคา"
+              value={price}
+              onChange={(e) => {
+                priceTouchedRef.current = true;
+                setPrice(e.target.value);
+              }}
+            />
+          </div>
         </div>
 
         <fieldset>
