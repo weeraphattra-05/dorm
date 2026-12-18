@@ -40,6 +40,8 @@ const fmtDMY = (iso: string | null | undefined) => {
   return `${d}/${m}/${y}`;
 };
 
+const normalizePhone = (v: string) => v.replace(/\D/g, "").slice(0, 10);
+
 export default function Residents() {
   const { dorm } = useDorm();
   const navigate = useNavigate();
@@ -48,23 +50,20 @@ export default function Residents() {
   const [stays, setStays] = useState<Stay[]>([]);
   const [busy, setBusy] = useState(false);
 
-  // ฉบับร่างที่กรอกค้างไว้ (อ่านครั้งเดียวตอนเปิดหน้า)
   const [draft] = useState(() => readDraft());
   const roomParam = searchParams.get("room");
   const hasContent = (d: { name: string; phone: string; note: string; deposit: string; checkout: string; room: string } | null) =>
     Boolean(d && (d.name || d.phone || d.note || d.deposit || d.checkout || d.room));
   const [restored, setRestored] = useState(() => hasContent(draft));
   const submittedRef = useRef(false);
-  const checkinRef = useRef<HTMLInputElement>(null);
-  const checkoutRef = useRef<HTMLInputElement>(null);
+  const priceTouchedRef = useRef(false);
 
   const [selectedRoomId, setSelectedRoomId] = useState(roomParam ?? draft?.room ?? "");
   const [fullName, setFullName] = useState(draft?.name ?? "");
-  const [phone, setPhone] = useState(draft?.phone ?? "");
+  const [phone, setPhone] = useState(() => normalizePhone(draft?.phone ?? ""));
   const [guests, setGuests] = useState(draft?.guests || "1");
   const [checkinDate, setCheckinDate] = useState(searchParams.get("checkin") || draft?.checkin || todayStr());
   const [checkoutDate, setCheckoutDate] = useState(searchParams.get("checkout") || draft?.checkout || "");
-  // ถ้ากดห้องใหม่จากผังห้อง ให้ราคาตามห้องใหม่ (ไม่ใช้ราคาเก่าในฉบับร่าง)
   const [price, setPrice] = useState(roomParam && draft && roomParam !== draft.room ? "" : draft?.price ?? "");
   const [payment, setPayment] = useState<PaymentStatus>(draft?.payment ?? "full");
   const [deposit, setDeposit] = useState(draft?.deposit ?? "");
@@ -93,7 +92,6 @@ export default function Residents() {
     load();
   }, [load]);
 
-  // กู้คืนไฟล์สลีปที่แนบค้างไว้
   useEffect(() => {
     let alive = true;
     loadSlipDraft().then((f) => {
@@ -104,7 +102,6 @@ export default function Residents() {
     return () => { alive = false; };
   }, []);
 
-  // บันทึกฉบับร่างอัตโนมัติทุกครั้งที่แก้ข้อมูล
   useEffect(() => {
     if (submittedRef.current) return;
     const d = { room: selectedRoomId, name: fullName, phone, guests, checkin: checkinDate, checkout: checkoutDate, price, payment, deposit, note };
@@ -112,7 +109,6 @@ export default function Residents() {
     else removeDraftText();
   }, [selectedRoomId, fullName, phone, guests, checkinDate, checkoutDate, price, payment, deposit, note]);
 
-  // บันทึก/ลบไฟล์สลีปฉบับร่าง (รอให้กู้คืนเสร็จก่อน กันเขียนทับ)
   useEffect(() => {
     if (!slipLoaded || submittedRef.current) return;
     if (slip) void saveSlipDraft(slip);
@@ -120,7 +116,8 @@ export default function Residents() {
   }, [slip, slipLoaded]);
 
   const resetForm = () => {
-    submittedRef.current = true; // หยุดบันทึกชั่วคราวระหว่างล้าง
+    submittedRef.current = true;
+    priceTouchedRef.current = false;
     clearDraft();
     setSelectedRoomId(""); setFullName(""); setPhone(""); setGuests("1");
     setCheckinDate(todayStr()); setCheckoutDate(""); setPrice("");
@@ -129,24 +126,44 @@ export default function Residents() {
     setTimeout(() => { submittedRef.current = false; }, 0);
   };
 
-  // ใส่ราคาห้องให้อัตโนมัติเมื่อเลือกห้อง
+  const datesOk = Boolean(checkinDate && checkoutDate && checkoutDate > checkinDate);
+  const nights = datesOk ? nightsBetween(checkinDate, checkoutDate) : 0;
+  const selectedRoom = useMemo(() => rooms.find((x) => x.id === selectedRoomId), [rooms, selectedRoomId]);
+
+  const computeRoomPrice = useCallback(
+    (rm: Room | undefined, nightCount: number) => {
+      if (!rm || rm.monthly_rent <= 0) return "";
+      if (rm.rental_type === "daily" && nightCount > 0) {
+        return String(rm.monthly_rent * nightCount);
+      }
+      return String(rm.monthly_rent);
+    },
+    []
+  );
+
   const handleSelectRoom = (id: string) => {
+    priceTouchedRef.current = false;
     setSelectedRoomId(id);
     const rm = rooms.find((x) => x.id === id);
-    setPrice(rm && rm.monthly_rent > 0 ? String(rm.monthly_rent) : "");
+    setPrice(computeRoomPrice(rm, nights));
   };
 
-  // ถ้ามาจากการกดห้องในผัง ให้ใส่ราคาให้ครั้งแรกที่โหลดห้องเสร็จ
   useEffect(() => {
     const q = searchParams.get("room");
-    if (q && rooms.length > 0 && price === "") {
+    if (q && rooms.length > 0 && price === "" && !priceTouchedRef.current) {
       const rm = rooms.find((x) => x.id === q);
-      if (rm && rm.monthly_rent > 0) setPrice(String(rm.monthly_rent));
+      if (rm && rm.monthly_rent > 0) setPrice(computeRoomPrice(rm, nights));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rooms]);
 
-  // ตัวอย่างสลีปที่เลือก
+  useEffect(() => {
+    if (!selectedRoom || priceTouchedRef.current) return;
+    if (selectedRoom.rental_type === "daily" && nights > 0 && selectedRoom.monthly_rent > 0) {
+      setPrice(String(selectedRoom.monthly_rent * nights));
+    }
+  }, [selectedRoom, nights]);
+
   useEffect(() => {
     if (!slip || !slip.type.startsWith("image/")) { setSlipPreview(null); return; }
     const url = URL.createObjectURL(slip);
@@ -154,24 +171,23 @@ export default function Residents() {
     return () => URL.revokeObjectURL(url);
   }, [slip]);
 
-  const datesOk = Boolean(checkinDate && checkoutDate && checkoutDate > checkinDate);
-  const nights = datesOk ? nightsBetween(checkinDate, checkoutDate) : 0;
-
-  // ห้องไหนไม่ว่างในช่วงวันที่ที่เลือก
   const busyRoom = useCallback(
     (roomId: string) =>
       datesOk ? stays.find((s) => s.room_id === roomId && overlaps(s, checkinDate, checkoutDate)) : undefined,
     [datesOk, stays, checkinDate, checkoutDate]
   );
   const conflict = selectedRoomId ? busyRoom(selectedRoomId) : undefined;
-  const vacantCount = useMemo(
-    () => (datesOk ? rooms.filter((r) => !busyRoom(r.id)).length : rooms.length),
-    [rooms, datesOk, busyRoom]
-  );
 
+  const phoneValid = phone.length === 10;
   const guestsNum = Number(guests);
   const canSubmit =
-    !busy && Boolean(selectedRoomId) && datesOk && !conflict && Number.isInteger(guestsNum) && guestsNum >= 1;
+    !busy &&
+    Boolean(selectedRoomId) &&
+    datesOk &&
+    !conflict &&
+    phoneValid &&
+    Number.isInteger(guestsNum) &&
+    guestsNum >= 1;
 
   const onCheckin = (v: string) => {
     setCheckinDate(v);
@@ -194,11 +210,11 @@ export default function Residents() {
   const handleCheckInSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!dorm) return;
-    // กันไว้อีกชั้นเผื่อมีการกดผ่าน Enter
     if (!checkinDate || !checkoutDate) return toast.error("กรุณาระบุวันที่เข้าและวันที่ออกให้ครบ");
     if (checkoutDate <= checkinDate) return toast.error("วันที่ออกต้องหลังวันที่เข้า");
     if (!selectedRoomId) return toast.error("กรุณาเลือกห้องพัก");
     if (conflict) return toast.error("ห้องนี้ไม่ว่างในช่วงวันที่เลือก");
+    if (!phoneValid) return toast.error("กรุณากรอกเบอร์โทรศัพท์ให้ครบ 10 หลัก");
 
     const rm = rooms.find((x) => x.id === selectedRoomId);
     const guestLabel = fullName.trim() || `ผู้พักห้อง ${rm?.room_no ?? ""}`;
@@ -214,14 +230,14 @@ export default function Residents() {
       });
       if (up.error) {
         setBusy(false);
-        return toast.error("อัปโหลดสลีปไม่สำเร็จ: " + up.error.message);
+        return toast.error("อัปโหลดสลิปไม่สำเร็จ: " + up.error.message);
       }
     }
 
     const { error } = await supabase.from("residents").insert({
       dorm_id: dorm.id,
       full_name: guestLabel,
-      phone: phone.trim() || null,
+      phone,
       guests_count: guestsNum,
       room_id: selectedRoomId,
       move_in_date: checkinDate,
@@ -235,12 +251,10 @@ export default function Residents() {
     setBusy(false);
 
     if (error) {
-      // บันทึกไม่สำเร็จ: ข้อมูลในฟอร์มและฉบับร่างยังอยู่ ไม่ต้องกรอกใหม่
-      if (slipPath) await supabase.storage.from("slips").remove([slipPath]); // ลบได้เฉพาะเจ้าของ ถ้าลบไม่ได้ก็ไม่เป็นไร
+      if (slipPath) await supabase.storage.from("slips").remove([slipPath]);
       return toast.error("บันทึกไม่สำเร็จ: " + error.message);
     }
 
-    // สำเร็จแล้วจึงล้างฉบับร่าง
     submittedRef.current = true;
     clearDraft();
     toast.success(`บันทึกห้อง ${rm?.room_no ?? ""} เรียบร้อย (${fmtShort(checkinDate)} → ${fmtShort(checkoutDate)})`);
@@ -277,22 +291,18 @@ export default function Residents() {
             <label className={label} htmlFor="checkin">
               วันที่เข้า (Check-in) <span className="text-rose-600">*</span>
             </label>
-            <div
-              onClick={() => checkinRef.current?.showPicker?.()}
-              className={`relative flex cursor-pointer items-center justify-between ${field}`}
-            >
+            <div className={`relative flex items-center justify-between ${field}`}>
               <span className={checkinDate ? "text-slate-900" : "text-slate-400"}>
                 {checkinDate ? fmtDMY(checkinDate) : "ว/ด/ป"}
               </span>
               <CalendarDays className="h-5 w-5 text-slate-800" />
               <input
-                ref={checkinRef}
                 id="checkin"
                 type="date"
                 required
                 value={checkinDate}
                 onChange={(e) => onCheckin(e.target.value)}
-                className="sr-only"
+                className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
               />
             </div>
           </div>
@@ -301,30 +311,29 @@ export default function Residents() {
             <label className={label} htmlFor="checkout">
               วันที่ออก (Check-out) <span className="text-rose-600">*</span>
             </label>
-            <div
-              onClick={() => checkoutRef.current?.showPicker?.()}
-              className={`relative flex cursor-pointer items-center justify-between ${field}`}
-            >
+            <div className={`relative flex items-center justify-between ${field}`}>
               <span className={checkoutDate ? "text-slate-900" : "text-slate-400"}>
                 {checkoutDate ? fmtDMY(checkoutDate) : "ว/ด/ป"}
               </span>
               <CalendarDays className="h-5 w-5 text-slate-800" />
               <input
-                ref={checkoutRef}
                 id="checkout"
                 type="date"
                 required
                 min={checkinDate ? addDays(checkinDate, 1) : undefined}
                 value={checkoutDate}
                 onChange={(e) => setCheckoutDate(e.target.value)}
-                className="sr-only"
+                className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
               />
             </div>
           </div>
         </div>
         {datesOk && (
           <p className="text-sm text-slate-600">
-            พัก {nights} คืน 
+            พัก {nights} คืน
+            {selectedRoom?.rental_type === "daily" && selectedRoom.monthly_rent > 0
+              ? ` (฿${selectedRoom.monthly_rent.toLocaleString()} × ${nights} คืน = ฿${(selectedRoom.monthly_rent * nights).toLocaleString()})`
+              : ""}
           </p>
         )}
 
@@ -375,18 +384,27 @@ export default function Residents() {
 
         <div className="grid gap-4 sm:grid-cols-[1fr_160px]">
           <div>
-            <label className={label} htmlFor="phone">เบอร์โทร</label>
+            <label className={label} htmlFor="phone">
+              เบอร์โทร <span className="text-rose-600">*</span>
+            </label>
             <input
               id="phone"
               type="tel"
-              inputMode="tel"
-              autoComplete="off"
+              inputMode="numeric"
+              pattern="\d{10}"
+              required
+              autoComplete="tel-national"
               maxLength={10}
               className={field}
-              placeholder="08x-xxx-xxxx"
+              placeholder="08xxxxxxxx (10 หลัก)"
               value={phone}
-              onChange={(e) => setPhone(e.target.value)}
+              onChange={(e) => setPhone(normalizePhone(e.target.value))}
             />
+            {phone.length > 0 && !phoneValid && (
+              <p className="mt-1 text-xs font-semibold text-rose-600">
+                กรอกเบอร์โทรให้ครบ 10 หลัก (ขาดอีก {10 - phone.length} ตัว)
+              </p>
+            )}
           </div>
           <div>
             <label className={label} htmlFor="guests">จำนวนคน</label>
@@ -413,7 +431,10 @@ export default function Residents() {
             className={field}
             placeholder="ราคา"
             value={price}
-            onChange={(e) => setPrice(e.target.value)}
+            onChange={(e) => {
+              priceTouchedRef.current = true;
+              setPrice(e.target.value);
+            }}
           />
         </div>
 
@@ -462,12 +483,12 @@ export default function Residents() {
           )}
         </fieldset>
 
-        {/* แนบสลีป */}
+        {/* แนบสลิป */}
         <div>
-          <span className={label}>แนบสลีปการโอนเงิน (ไม่บังคับ)</span>
+          <span className={label}>แนบสลิปการโอนเงิน (ไม่บังคับ)</span>
           {!slip ? (
             <label className="flex h-14 cursor-pointer items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50 text-base font-semibold text-slate-600 hover:bg-slate-100">
-              <Paperclip className="h-5 w-5" /> เลือกรูปสลีป / PDF (ไม่เกิน 5 MB)
+              <Paperclip className="h-5 w-5" /> เลือกรูปสลิป / PDF (ไม่เกิน 5 MB)
               <input
                 type="file"
                 accept="image/jpeg,image/png,image/webp,application/pdf"
@@ -481,7 +502,7 @@ export default function Residents() {
           ) : (
             <div className="flex items-center gap-3 rounded-2xl border border-slate-200 bg-slate-50 p-3">
               {slipPreview ? (
-                <img src={slipPreview} alt="ตัวอย่างสลีป" className="h-20 w-20 rounded-xl object-cover" />
+                <img src={slipPreview} alt="ตัวอย่างสลิป" className="h-20 w-20 rounded-xl object-cover" />
               ) : (
                 <span className="flex h-20 w-20 items-center justify-center rounded-xl bg-white text-sm font-bold text-slate-500">
                   PDF
@@ -490,7 +511,7 @@ export default function Residents() {
               <span className="min-w-0 flex-1 truncate text-sm font-semibold text-slate-700">{slip.name}</span>
               <button
                 type="button"
-                aria-label="เอาสลีปออก"
+                aria-label="เอาสลิปออก"
                 onClick={() => setSlip(null)}
                 className="rounded-lg p-2 text-slate-500 hover:bg-slate-200"
               >
